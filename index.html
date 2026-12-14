@@ -16,16 +16,16 @@
       <div class="settings-panel">
       <label>Speech-to-text
         <select id="transcriptionProvider">
-          <option value="cloud">OpenAI API</option>
-          <option value="local">Local Whisper (free, offline)</option>
+          <option value="cloud">OpenAI Realtime</option>
+          <option value="local">Local Whisper (offline)</option>
           <option value="off">Off (screen text only)</option>
         </select>
       </label>
-      <div id="whisperFields" hidden>
-        <label>Whisper executable<input id="whisperExecutable" placeholder="Full path to whisper-cli.exe"></label>
-        <label>Whisper model<input id="whisperModel" placeholder="Full path to ggml-base.en.bin"></label>
-        <p class="hint">Local transcription uses English audio. Keep the executable with its DLLs.</p>
-      </div>
+      <details id="whisperFields" hidden>
+        <summary>Custom Whisper files</summary>
+        <label>Whisper executable<input id="whisperExecutable" placeholder="Bundled Whisper by default"></label>
+        <label>Whisper model<input id="whisperModel" placeholder="Bundled English model by default"></label>
+      </details>
       <label>Answer provider
         <select id="answerProvider">
           <option value="openai">OpenAI</option>
@@ -38,34 +38,52 @@
       <div id="geminiKeyField" hidden><label>Gemini API key<input id="geminiKey" type="password" autocomplete="off"></label></div>
       <div class="columns">
         <label>Answer model<input id="answerModel" maxlength="100"></label>
-        <label id="cloudModel">Transcription model<input id="transcriptionModel" value="gpt-4o-mini-transcribe"></label>
+        <label id="cloudModel">Transcription model<input id="transcriptionModel" value="gpt-live-transcribe"></label>
       </div>
+      <label>Answer length<select id="answerLength">
+          <option value="short">Short · 2–3 sentences, about 20 seconds</option>
+          <option value="standard" selected>Standard · 5–8 sentences, about 1 minute</option>
+          <option value="long">Long · 10–14 sentences, about 2 minutes</option>
+        </select></label>
       <label>Resume<textarea id="resume" rows="4" maxlength="30000" placeholder="Paste your experience, skills, and achievements."></textarea></label>
       <label>Job description<textarea id="jobDescription" rows="4" maxlength="10000" placeholder="Paste the role, responsibilities, and requirements."></textarea></label>
       <label>Notes<textarea id="notes" rows="3" maxlength="10000" placeholder="Add interview context or personal facts."></textarea></label>
+      <label>Your name in captions<input id="captionName" maxlength="100" autocomplete="off" placeholder="Name your meeting app shows for you, such as in Microsoft Teams"></label>
+      <p class="hint">Screen text treats captions labeled with this name, or with You, as yours and leaves them out of interviewer captions.</p>
       <label>System prompt<textarea id="systemPrompt" rows="8" maxlength="8000" placeholder="Clear and apply to restore the default."></textarea></label>
       <button id="applyPrompt" class="secondary" type="button">Apply prompt</button>
+      <label>Interview prep prompt<textarea id="prepPrompt" rows="4" maxlength="8000"></textarea></label>
       <button id="apply">Apply settings</button>
+      <div class="actions">
+        <button id="importSettings" type="button" class="secondary">Import settings JSON</button>
+        <button id="exportSettings" type="button" class="secondary">Export settings JSON</button>
+      </div>
+      <p class="hint">Settings exports include your interview context and prompts. API keys stay on this computer.</p>
       <label>Ask AI shortcut<input id="answerShortcut" value="Ctrl+Space" maxlength="40"></label>
       <button id="saveShortcut" class="secondary" type="button">Set shortcut</button>
-      <p class="hint">Applied settings and API keys are saved encrypted on this computer. Cloud transcription uses OpenAI. Local Whisper works offline.</p>
+      <p class="hint">Applied settings and API keys are saved encrypted on this computer. Realtime transcription streams speech to OpenAI as you listen. Local Whisper works offline.</p>
       </div>
     </details>
     <div class="window-buttons" aria-label="Window controls">
-      <button id="minimizeWindow" class="secondary" type="button" aria-label="Minimize" title="Minimize">−</button>
+      <button id="minimizeWindow" class="secondary" type="button" aria-label="Minimize to tray" title="Minimize to tray">−</button>
       <button id="maximizeWindow" class="secondary" type="button" aria-label="Maximize or restore" title="Maximize or restore">□</button>
       <button id="closeWindow" class="secondary" type="button" aria-label="Close" title="Close">×</button>
     </div>
   </header>
   <div class="toolbar" aria-label="Session controls">
+    <button id="alwaysOnTop" class="secondary" aria-pressed="true">Always on top</button>
+    <button id="viewLog" class="secondary">Session log</button>
     <button id="listen" disabled>Start listening</button>
     <button id="stop" disabled class="secondary">Stop</button>
     <button id="testAudio" class="secondary">Test system audio</button>
     <button id="selectScreen" class="secondary">Select screen text</button>
     <button id="stopScreen" class="secondary" disabled>Stop screen text</button>
     <label class="check"><input type="checkbox" id="auto" disabled> Auto-answer</label>
+    <label class="check" title="Enable overlay opacity and request Windows capture exclusion">
+      <input type="checkbox" id="transparentMode" disabled> Transparent mode
+    </label>
     <label class="window-opacity">
-      Overlay opacity <input id="opacity" type="range" min="35" max="100" step="5" value="100">
+      Overlay opacity <input id="opacity" type="range" disabled min="35" max="100" step="5" value="100">
       <output id="opacityValue" for="opacity">100%</output>
     </label>
     <label class="audio-meter">System audio <meter id="level" min="0" max="1" value="0"></meter></label>
@@ -75,8 +93,8 @@
     <p id="audioState">Audio stopped</p>
     <p id="screenState" role="status">Screen text off</p>
   </div>
-  <main>
-    <section class="captions" aria-labelledby="captionHeading">
+  <main id="interviewColumns">
+    <section id="captionsPane" class="captions" aria-labelledby="captionHeading">
       <div class="pane-header">
         <h2 id="captionHeading">Interviewer captions</h2>
         <div class="actions">
@@ -84,13 +102,14 @@
           <button id="clearCaptions" class="secondary" disabled>Clear</button>
         </div>
       </div>
-      <div id="transcript" role="group" aria-label="Select a caption to use it as your question"></div>
+      <div id="transcript" role="group" aria-label="Click a recruiter paragraph to get an answer"></div>
       <div class="latest">
         <button id="useLatest" class="secondary" disabled>Use latest turn</button>
-        <p id="latestText">Listen to system audio or select a screen area.</p>
+        <p id="latestText"></p>
       </div>
     </section>
-    <section class="response" aria-labelledby="responseHeading">
+    <div class="column-divider" role="separator" aria-label="Resize interviewer captions" aria-orientation="vertical" aria-controls="captionsPane responsePane" tabindex="0"></div>
+    <section id="responsePane" class="response" aria-labelledby="responseHeading">
       <div class="pane-header">
         <h2 id="responseHeading">AI response</h2>
         <div class="actions">
@@ -99,23 +118,57 @@
         </div>
       </div>
       <div id="output" tabindex="0" aria-label="AI response"></div>
-      <label for="question" class="question-label">Question</label>
-      <div class="compose">
-        <textarea id="question" rows="3" placeholder="Type a question or select a caption. Leave blank to ask about the latest turn."></textarea>
-        <button id="answer" disabled>Ask AI</button>
-      </div>
-      <div class="actions commands" aria-label="Answer commands">
-        <button id="short" class="secondary" disabled>Short</button>
-        <button id="explain" class="secondary" disabled>Explain</button>
-        <button id="negotiate" class="secondary" disabled>Negotiate</button>
-        <button id="askThem" class="secondary" disabled>Ask them</button>
-        <button id="strategy" class="secondary" disabled>Strategy</button>
-        <button id="summarize" class="secondary" disabled>Summarize</button>
+      <div class="question-area">
+        <label for="question" class="question-label">Question</label>
+        <div class="compose">
+          <textarea id="question" rows="3" placeholder="Type a question or click a recruiter paragraph for an answer."></textarea>
+        </div>
+        <div class="actions commands" aria-label="Answer commands">
+          <button id="short" class="secondary" disabled>Short</button>
+          <button id="explain" class="secondary" disabled>Explain</button>
+          <button id="negotiate" class="secondary" disabled>Negotiate</button>
+          <button id="askThem" class="secondary" disabled>Ask them</button>
+          <button id="strategy" class="secondary" disabled>Strategy</button>
+          <button id="summarize" class="secondary" disabled>Summarize</button>
+          <button id="answer" disabled>Ask AI</button>
+        </div>
       </div>
     </section>
+    <div class="column-divider" role="separator" aria-label="Resize AI response and interview prep" aria-orientation="vertical" aria-controls="responsePane prepPane" tabindex="0"></div>
+    <section id="prepPane" class="prep" aria-labelledby="prepHeading">
+      <div class="prep-header">
+        <h2 id="prepHeading">Interview prep</h2>
+        <div class="actions commands">
+          <button id="generatePrep" class="secondary">Generate Q&amp;A</button>
+          <button id="loadPrep" class="secondary">Open DOCX</button>
+          <button id="savePrep" class="secondary">Save DOCX</button>
+        </div>
+      </div>
+        <input id="prepSearch" type="search" placeholder="Search questions and answers" aria-label="Search interview prep">
+        <p id="prepStatus" role="status"></p>
+        <select id="prepResults" size="3" aria-label="Matching prep questions"></select>
+        <label for="prepQuestion">Prepared question</label>
+        <input id="prepQuestion" maxlength="2000">
+        <label for="prepAnswer">Prepared answer</label>
+        <textarea id="prepAnswer" rows="8" maxlength="6000"></textarea>
+        <div class="actions commands">
+          <button id="addPrep" class="secondary">Add question</button>
+          <button id="deletePrep" class="secondary" disabled>Delete selected</button>
+        </div>
+    </section>
   </main>
-  <footer><span id="protection">Capture exclusion is unverified.</span><span>Ask AI <kbd id="activeShortcut">Ctrl+Space</kbd></span></footer>
+  <dialog id="sessionLog" aria-labelledby="logHeading">
+    <h2 id="logHeading">Session log</h2>
+    <pre id="logEntries"></pre>
+    <div class="actions">
+      <button id="exportLog">Save TXT</button>
+      <button id="newInterview" class="secondary">New interview</button>
+      <button id="closeLog" class="secondary">Close log</button>
+    </div>
+  </dialog>
+  <footer><span id="protection">Capture exclusion is unverified.</span><span id="appVersion"></span><span>Ask AI <kbd id="activeShortcut">Ctrl+Space</kbd></span></footer>
   <script src="caption-match.js"></script>
   <script src="renderer.js"></script>
+  <script src="column-layout.js"></script>
 </body>
 </html>

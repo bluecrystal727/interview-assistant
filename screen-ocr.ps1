@@ -24,18 +24,23 @@ public static class CaptureWindow {
     [DllImport("dwmapi.dll", EntryPoint="DwmGetWindowAttribute")]
     private static extern int DwmGetWindowIntAttribute(IntPtr hwnd, int attribute, out int value, int size);
 
-    public static bool? CursorNearRegion(long handle, double x, double y, double width, double height) {
+    // The area the pointer can cover, as fractions of the region: left, top, right, bottom.
+    // Null when the window is unavailable.
+    public static double[] PointerInRegion(long handle, double x, double y, double width, double height) {
         IntPtr hwnd = new IntPtr(handle);
         Rect rect;
         Point cursor;
         if (IsIconic(hwnd) || DwmGetWindowAttribute(hwnd, 9, out rect, 16) != 0) return null;
-        if (!GetCursorPos(out cursor)) return true;
-        double w = rect.Right - rect.Left;
-        double h = rect.Bottom - rect.Top;
-        // Include the visible pointer around its hotspot, accounting for display scaling.
-        double margin = 32 * Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
-        return cursor.X >= rect.Left + x * w - margin && cursor.X <= rect.Left + (x + width) * w + margin &&
-               cursor.Y >= rect.Top + y * h - margin && cursor.Y <= rect.Top + (y + height) * h + margin;
+        // An unknown position covers the whole region.
+        if (!GetCursorPos(out cursor)) return new double[] { -1, -1, 2, 2 };
+        double w = (rect.Right - rect.Left) * width;
+        double h = (rect.Bottom - rect.Top) * height;
+        double left = cursor.X - rect.Left - x * (rect.Right - rect.Left);
+        double top = cursor.Y - rect.Top - y * (rect.Bottom - rect.Top);
+        // The arrow and text pointers are drawn mostly below and right of the hotspot. Scale the
+        // area with the display.
+        double scale = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
+        return new double[] { (left - 8 * scale) / w, (top - 12 * scale) / h, (left + 24 * scale) / w, (top + 32 * scale) / h };
     }
 
     public static object Find(int x, int y, uint assistantPid) {
@@ -76,8 +81,15 @@ function Wait-Result($operation, [Type] $resultType) {
     $task.GetAwaiter().GetResult()
 }
 
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-function Read-ImageText([byte[]] $image) {
+# The app is English-only. Use an installed English recognizer and fall back to profile languages.
+$engine = $null
+$english = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages |
+    Where-Object { $_.LanguageTag -like 'en*' } | Select-Object -First 1
+if ($null -ne $english) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($english) }
+if ($null -eq $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+# Lines in reading order, without the first line the pointer covers and the lines below it, which
+# the pointer may hide or which would lose their speaker label.
+function Read-ImageText([byte[]] $image, $pointers) {
     $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
     $writer = [Windows.Storage.Streams.DataWriter]::new($stream)
     try {
@@ -89,7 +101,30 @@ function Read-ImageText([byte[]] $image) {
         $bitmap = Wait-Result ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         try {
             $result = Wait-Result ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-            return [string] $result.Text
+            $width = $bitmap.PixelWidth
+            $height = $bitmap.PixelHeight
+            $lines = foreach ($line in $result.Lines) {
+                $boxes = $line.Words | ForEach-Object { $_.BoundingRect }
+                [pscustomobject]@{
+                    Text = $line.Text
+                    Left = ($boxes | ForEach-Object { $_.X } | Measure-Object -Minimum).Minimum
+                    Top = ($boxes | ForEach-Object { $_.Y } | Measure-Object -Minimum).Minimum
+                    Right = ($boxes | ForEach-Object { $_.X + $_.Width } | Measure-Object -Maximum).Maximum
+                    Bottom = ($boxes | ForEach-Object { $_.Y + $_.Height } | Measure-Object -Maximum).Maximum
+                }
+            }
+            if (-not $lines) { return @{ text = ''; clipped = $false } }
+            $cut = [double]::PositiveInfinity
+            foreach ($pointer in $pointers) {
+                foreach ($line in $lines) {
+                    if ($line.Right -ge $pointer[0] * $width -and $line.Left -le $pointer[2] * $width -and
+                        $line.Bottom -ge $pointer[1] * $height -and $line.Top -le $pointer[3] * $height) {
+                        $cut = [Math]::Min($cut, $line.Top)
+                    }
+                }
+            }
+            $kept = @($lines | Where-Object { ($_.Top + $_.Bottom) / 2 -lt $cut })
+            return @{ text = ($kept | ForEach-Object { $_.Text }) -join "`n"; clipped = $kept.Count -lt @($lines).Count }
         } finally { $bitmap.Dispose() }
     } finally {
         $writer.Dispose()
@@ -103,12 +138,12 @@ while ($null -ne ($line = [Console]::ReadLine())) {
         if ($request.action -eq 'pick') {
             $response = @{ target = [CaptureWindow]::Find($request.x, $request.y, $request.pid) }
         } elseif ($request.action -eq 'cursor') {
-            $response = @{ cursorNear = [CaptureWindow]::CursorNearRegion([long]$request.hwnd,
+            $response = @{ pointer = [CaptureWindow]::PointerInRegion([long]$request.hwnd,
                 $request.x, $request.y, $request.width, $request.height) }
         } elseif ($null -eq $engine) {
             $response = @{ error = 'language' }
         } else {
-            $response = @{ text = Read-ImageText ([Convert]::FromBase64String($request.png)) }
+            $response = Read-ImageText ([Convert]::FromBase64String($request.png)) $request.pointers
         }
     }
     catch { $response = @{ error = 'capture' } }

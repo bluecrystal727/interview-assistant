@@ -6,6 +6,13 @@ const { pathToFileURL } = require('node:url');
 
 const script = Buffer.from(readFileSync(path.join(__dirname, 'screen-ocr.ps1'), 'utf8'), 'utf16le').toString('base64');
 
+// Windows paths ignore case, and Chromium reports the drive letter in upper case, so an app
+// started from "c:\..." would otherwise reject its own pages.
+function sameFileURL(first, second) {
+  if (typeof first !== 'string' || typeof second !== 'string') return false;
+  return process.platform === 'win32' ? first.toLowerCase() === second.toLowerCase() : first === second;
+}
+
 function cropBounds(region, size) {
   const x = Math.floor(region.x * size.width);
   const y = Math.floor(region.y * size.height);
@@ -29,6 +36,12 @@ function windowRegion(box, target) {
   }
   return { x: x / target.width, y: y / target.height,
     width: box.width / target.width, height: box.height / target.height };
+}
+
+// A pointer area, [left, top, right, bottom] as fractions of the region, that overlaps it.
+function pointerInRegion(pointer) {
+  return Array.isArray(pointer) && pointer.length === 4 && pointer.every(Number.isFinite) &&
+    pointer[2] >= 0 && pointer[0] <= 1 && pointer[3] >= 0 && pointer[1] <= 1;
 }
 
 function findWindowSource(sources, hwnd) {
@@ -104,10 +117,11 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
   let active;
   let reading;
   let lastFrame;
+  let contentProtected = false;
 
   function trustedPicker(event) {
     if (!selection || event.sender !== selection.window.webContents ||
-        event.senderFrame !== selection.window.webContents.mainFrame || event.senderFrame?.url !== pickerURL) {
+        event.senderFrame !== selection.window.webContents.mainFrame || !sameFileURL(event.senderFrame?.url, pickerURL)) {
       throw new Error('Untrusted region selection.');
     }
     return selection;
@@ -153,7 +167,6 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
     if (!picker.source) throw new Error('No window has been selected.');
     const previous = active;
     active = picker;
-    picker.cursorWasNear = true;
     selection = undefined;
     lastFrame = undefined;
     picker.window.hide();
@@ -163,8 +176,14 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
 
   return {
     isSelecting: () => Boolean(selection),
+    cancelSelection: () => selection?.window.close(),
+    setContentProtection(enabled) {
+      contentProtected = enabled;
+      selection?.window.setContentProtection(enabled);
+      active?.window.setContentProtection(enabled);
+    },
     allowsCapture: contents => Boolean(selection?.source && contents === selection.window.webContents &&
-      contents.getURL() === pickerURL),
+      sameFileURL(contents.getURL(), pickerURL)),
     select(onShown) {
       if (selection) return selection.result;
       const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -178,7 +197,7 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
         },
       });
       ocr.stop();
-      picker.setContentProtection(true);
+      picker.setContentProtection(contentProtected);
       picker.setAlwaysOnTop(true, 'screen-saver');
       picker.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       picker.webContents.on('will-navigate', event => event.preventDefault());
@@ -209,30 +228,28 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
       const target = active;
       reading = target;
       try {
+        // The pointer is drawn into captured frames, so OCR skips the text it covers. Positions
+        // before and after the capture, and at the previous reading, cover buffered frames.
         const before = await ocr.read(target.cursorRegion);
         if (target !== active || selection) return null;
-        if (before.cursorNear === null) return { unavailable: true };
-        if (before.cursorNear || target.cursorWasNear) {
-          // Let the capture stream replace any buffered frame containing the pointer.
-          target.cursorWasNear = before.cursorNear;
-          return { cursorNear: true };
-        }
+        if (!before.pointer) return { unavailable: true };
         const frame = await target.window.webContents.executeJavaScript('window.captureRegionFrame()');
         if (target !== active || selection) return null;
         if (frame?.resized) return { resized: true };
         if (!frame?.png) return { unavailable: true };
         const after = await ocr.read(target.cursorRegion);
         if (target !== active || selection) return null;
-        if (after.cursorNear === null) return { unavailable: true };
-        if (after.cursorNear) {
-          target.cursorWasNear = true;
-          return { cursorNear: true };
-        }
-        const text = lastFrame?.png === frame.png ? lastFrame.text
-          : (await ocr.read({ action: 'ocr', png: frame.png })).text.trim().slice(0, 4000);
+        if (!after.pointer) return { unavailable: true };
+        const pointers = [target.lastPointer, before.pointer, after.pointer].filter(pointerInRegion);
+        target.lastPointer = after.pointer;
+        const key = JSON.stringify(pointers);
+        const result = lastFrame?.png === frame.png && lastFrame.key === key ? lastFrame.result
+          : await ocr.read({ action: 'ocr', png: frame.png, pointers });
         if (target !== active || selection) return null;
-        lastFrame = { png: frame.png, text };
-        return { text, capturedAt: frame.capturedAt };
+        lastFrame = { png: frame.png, key, result };
+        const text = String(result.text || '').trim().slice(-4000).trim();
+        return result.clipped ? { text, capturedAt: frame.capturedAt, cursorNear: true }
+          : { text, capturedAt: frame.capturedAt };
       } catch (error) {
         if (target !== active || selection) return null;
         throw error;
@@ -251,4 +268,4 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
   };
 }
 
-module.exports = { cropBounds, displayRegion, windowRegion, findWindowSource, createOcrWorker, createScreenReader };
+module.exports = { sameFileURL, cropBounds, displayRegion, windowRegion, findWindowSource, createOcrWorker, createScreenReader };
