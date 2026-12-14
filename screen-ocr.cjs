@@ -104,6 +104,7 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
   let active;
   let reading;
   let lastFrame;
+  let contentProtected = false;
 
   function trustedPicker(event) {
     if (!selection || event.sender !== selection.window.webContents ||
@@ -163,6 +164,12 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
 
   return {
     isSelecting: () => Boolean(selection),
+    cancelSelection: () => selection?.window.close(),
+    setContentProtection(enabled) {
+      contentProtected = enabled;
+      selection?.window.setContentProtection(enabled);
+      active?.window.setContentProtection(enabled);
+    },
     allowsCapture: contents => Boolean(selection?.source && contents === selection.window.webContents &&
       contents.getURL() === pickerURL),
     select(onShown) {
@@ -178,7 +185,7 @@ function createScreenReader({ BrowserWindow, screen, ipcMain, desktopCapturer, o
         },
       });
       ocr.stop();
-      picker.setContentProtection(true);
+      picker.setContentProtection(contentProtected);
       picker.setAlwaysOnTop(true, 'screen-saver');
       picker.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       picker.webContents.on('will-navigate', event => event.preventDefault());

@@ -76,7 +76,12 @@ function Wait-Result($operation, [Type] $resultType) {
     $task.GetAwaiter().GetResult()
 }
 
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+# The app is English-only. Use an installed English recognizer and fall back to profile languages.
+$engine = $null
+$english = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages |
+    Where-Object { $_.LanguageTag -like 'en*' } | Select-Object -First 1
+if ($null -ne $english) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($english) }
+if ($null -eq $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
 function Read-ImageText([byte[]] $image) {
     $stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
     $writer = [Windows.Storage.Streams.DataWriter]::new($stream)
@@ -89,7 +94,7 @@ function Read-ImageText([byte[]] $image) {
         $bitmap = Wait-Result ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         try {
             $result = Wait-Result ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-            return [string] $result.Text
+            return ($result.Lines | ForEach-Object { $_.Text }) -join "`n"
         } finally { $bitmap.Dispose() }
     } finally {
         $writer.Dispose()

@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { pathToFileURL } = require('node:url');
 const { cropBounds, displayRegion, windowRegion, findWindowSource, createScreenReader } = require('../screen-ocr.cjs');
-const { captionKey, extendScreenCaption } = require('../caption-match.js');
+const { captionKey, mergeScreenCaption } = require('../caption-match.js');
+const extendScreenCaption = (previous, next) => mergeScreenCaption(previous, next)?.text ?? null;
 
 test('region fractions map to the captured image size, including its lower right edge', () => {
   assert.deepEqual(cropBounds({ x: 0.5, y: 0.75, width: 0.50000001, height: 0.25 }, { width: 1920, height: 1080 }),
@@ -32,7 +33,24 @@ test('rolling screen captions require overlap and tolerate small OCR errors', ()
   assert.equal(extendScreenCaption('How would you test a payment API', 'would you tesl a payment API? What would you automate?'),
     'How would you test a payment API? What would you automate?');
   assert.equal(extendScreenCaption('Can you test API version 1?', 'Can you test API version 2?'), null);
-  assert.equal(extendScreenCaption('You can deploy this now', 'You can’t deploy this now'), null);
+  // An unfinished live caption can be revised. The newer reading wins and is never hidden as OCR noise.
+  assert.equal(extendScreenCaption('You can deploy this now', 'You can’t deploy this now'), 'You can’t deploy this now');
+});
+
+test('caption merging follows live revisions and ignores OCR misreadings', () => {
+  assert.equal(extendScreenCaption('I want to no about', 'I want to know about your project'), 'I want to know about your project');
+  assert.equal(extendScreenCaption('Tell me about your last project and what you', 'last project and what do you think went wrong'),
+    'Tell me about your last project and what do you think went wrong');
+  assert.equal(extendScreenCaption('How would you test a payment API', 'How would you test a payrnent API? What would'),
+    'How would you test a payment API? What would');
+  assert.equal(extendScreenCaption('We use Kafka for the event pipeline', 'Wc usc Kafka for thc cvcnt pipeline and Postgres'),
+    'We use Kafka for the event pipeline and Postgres');
+  assert.equal(extendScreenCaption('Thanks for joining. Can you tell me about your last project and', 'about your last project and what you'),
+    'Thanks for joining. Can you tell me about your last project and what you');
+  // A finished sentence is not revised, and a frame showing only part of the text changes nothing.
+  assert.equal(extendScreenCaption('What is your biggest strength?', 'And what is your biggest weakness?'), null);
+  assert.equal(extendScreenCaption('One two three four five six seven eight nine', 'One two three four'),
+    'One two three four five six seven eight nine');
 });
 
 test('dragging pins the initial window and OCR keeps using it when other windows cover it', async () => {
@@ -83,6 +101,8 @@ test('dragging pins the initial window and OCR keeps using it when other windows
   const selection = reader.select(() => { assistantHidden = picker.shown; });
   await Promise.resolve();
   assert.equal(assistantHidden, true);
+  assert.equal(picker.protected, false);
+  reader.setContentProtection(true);
   assert.equal(picker.protected, true);
   const event = { sender: picker.webContents, senderFrame: picker.webContents.mainFrame };
   await handlers.get('screen-window-anchor')(event, { x: 0.125, y: 0.125 });
@@ -94,6 +114,8 @@ test('dragging pins the initial window and OCR keeps using it when other windows
   handlers.get('screen-region-picked')(event, true);
   assert.equal(await selection, true);
   assert.equal(picker.hidden, true);
+  reader.setContentProtection(false);
+  assert.equal(picker.protected, false);
   assert.equal(reader.allowsCapture(picker.webContents), false);
   cursorNear = true;
   assert.deepEqual(await reader.read(), { cursorNear: true });

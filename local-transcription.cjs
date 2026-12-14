@@ -6,6 +6,13 @@ const { promisify } = require('node:util');
 
 const run = promisify(execFile);
 
+function bundledWhisperFiles(resources) {
+  return {
+    executable: path.join(resources, 'whisper', 'whisper-cli.exe'),
+    model: path.join(resources, 'whisper', 'ggml-base.en.bin'),
+  };
+}
+
 async function checkWhisperFiles(executable, model) {
   if (!path.isAbsolute(executable) || path.basename(executable).toLowerCase() !== 'whisper-cli.exe') {
     throw new Error('Enter the full path to whisper-cli.exe.');
@@ -53,4 +60,4 @@ async function transcribeLocally(wav, { executable, model }, signal) {
   }
 }
 
-module.exports = { checkWhisperFiles, transcribeLocally };
+module.exports = { bundledWhisperFiles, checkWhisperFiles, transcribeLocally };
