@@ -99,11 +99,11 @@ function addCaption(text) {
   history.push(entry);
   caption.type = 'button';
   caption.className = 'caption';
-  caption.title = 'Get a short answer';
+  caption.title = 'Get an answer';
   caption.textContent = text;
   caption.onclick = () => {
     fillQuestion(entry.text);
-    return answer('short', entry.text);
+    return answer('', entry.text);
   };
   ui.transcript.append(caption);
   if (history.length > 60) {
@@ -353,7 +353,8 @@ function askedQuestion() {
   return questionBoxFree() ? latestQuestion || ui.question.value.trim() : ui.question.value.trim();
 }
 
-async function answer(command = 'short', question = askedQuestion(), auto = false) {
+// An empty command gives the full answer described by the system prompt.
+async function answer(command = '', question = askedQuestion(), auto = false) {
   clearTimeout(autoTimer);
   if (resettingInterview) return;
   if (!question) return status('Enter or capture a question first.');
@@ -472,7 +473,7 @@ function scheduleAutoAnswer(sequence) {
   autoTimer = setTimeout(() => {
     if (sessionEpoch === epoch && sequence === latestInterviewerCommit && queued === 0 && !speaking &&
         newInterviewerText && answersAvailable && ui.auto.checked) {
-      void answer('short', latestQuestion, true);
+      void answer('', latestQuestion, true);
     }
   }, autoAnswerDelayMs);
 }
@@ -563,6 +564,8 @@ async function releaseAudio() {
 }
 
 function updateProviderFields() {
+  // Settings saved before Answer length existed, or an unknown value, use the standard length.
+  if (!ui.answerLength.value) ui.answerLength.value = 'standard';
   const provider = ui.answerProvider.value;
   const cloud = ui.transcriptionProvider.value === 'cloud';
   ui.whisperFields.hidden = ui.transcriptionProvider.value !== 'local';
@@ -619,6 +622,7 @@ ui.apply.onclick = async () => {
       transcriptionModel: ui.transcriptionModel.value,
       resume: ui.resume.value, jobDescription: ui.jobDescription.value, notes: ui.notes.value,
       captionName: ui.captionName.value,
+      answerLength: ui.answerLength.value,
       systemPrompt: prompt,
       prepPrompt: ui.prepPrompt.value,
       whisperExecutable: ui.whisperExecutable.value, whisperModel: ui.whisperModel.value,
@@ -634,7 +638,7 @@ ui.apply.onclick = async () => {
 
 // Settings restored from the saved session, and those that settings JSON files also carry.
 const sessionFields = ['answerProvider', 'answerModel', 'transcriptionProvider', 'transcriptionModel',
-  'whisperExecutable', 'whisperModel', 'resume', 'jobDescription', 'notes', 'captionName'];
+  'whisperExecutable', 'whisperModel', 'resume', 'jobDescription', 'notes', 'captionName', 'answerLength'];
 const portableFields = [...sessionFields, 'systemPrompt', 'prepPrompt', 'answerShortcut'];
 
 ui.exportSettings.onclick = async () => {

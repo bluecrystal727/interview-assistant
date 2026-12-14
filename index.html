@@ -40,6 +40,11 @@
         <label>Answer model<input id="answerModel" maxlength="100"></label>
         <label id="cloudModel">Transcription model<input id="transcriptionModel" value="gpt-live-transcribe"></label>
       </div>
+      <label>Answer length<select id="answerLength">
+          <option value="short">Short · 2–3 sentences, about 20 seconds</option>
+          <option value="standard" selected>Standard · 5–8 sentences, about 1 minute</option>
+          <option value="long">Long · 10–14 sentences, about 2 minutes</option>
+        </select></label>
       <label>Resume<textarea id="resume" rows="4" maxlength="30000" placeholder="Paste your experience, skills, and achievements."></textarea></label>
       <label>Job description<textarea id="jobDescription" rows="4" maxlength="10000" placeholder="Paste the role, responsibilities, and requirements."></textarea></label>
       <label>Notes<textarea id="notes" rows="3" maxlength="10000" placeholder="Add interview context or personal facts."></textarea></label>
@@ -97,7 +102,7 @@
           <button id="clearCaptions" class="secondary" disabled>Clear</button>
         </div>
       </div>
-      <div id="transcript" role="group" aria-label="Click a recruiter paragraph to get a short answer"></div>
+      <div id="transcript" role="group" aria-label="Click a recruiter paragraph to get an answer"></div>
       <div class="latest">
         <button id="useLatest" class="secondary" disabled>Use latest turn</button>
         <p id="latestText"></p>
@@ -116,7 +121,7 @@
       <div class="question-area">
         <label for="question" class="question-label">Question</label>
         <div class="compose">
-          <textarea id="question" rows="3" placeholder="Type a question or click a recruiter paragraph for a short answer."></textarea>
+          <textarea id="question" rows="3" placeholder="Type a question or click a recruiter paragraph for an answer."></textarea>
         </div>
         <div class="actions commands" aria-label="Answer commands">
           <button id="short" class="secondary" disabled>Short</button>

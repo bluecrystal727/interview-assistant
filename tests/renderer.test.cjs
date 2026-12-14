@@ -230,7 +230,7 @@ test('pure silence boundary finishes a pending question without an API upload', 
   await r.elements.stop.onclick();
 });
 
-test('one click requests a short answer using the whole recruiter paragraph', async () => {
+test('one click requests a full answer using the whole recruiter paragraph', async () => {
   const r = renderer();
   await r.elements.apply.onclick();
   vm.runInContext(`recordScreenCaption('First sentence. Second sentence.');
@@ -239,7 +239,7 @@ test('one click requests a short answer using the whole recruiter paragraph', as
   r.elements.question.value = 'My notes.';
   await r.captions[0].onclick({ detail: 1 });
   assert.equal(r.answers.length, 1);
-  assert.equal(r.answers[0].command, 'short');
+  assert.equal(r.answers[0].command, '');
   assert.equal(r.answers[0].question, 'First sentence. Second sentence. Third sentence?');
   assert.equal(r.elements.question.value, r.answers[0].question);
 });
@@ -462,7 +462,7 @@ test('captions leave typed questions intact and Ask AI can use the latest turn',
   r.elements.question.value = '';
   await r.elements.answer.onclick();
   assert.equal(r.answers[1].question, 'Question Question');
-  assert.equal(r.answers[1].command, 'short');
+  assert.equal(r.answers[1].command, '');
   assert.equal(r.elements.question.value, 'Question Question');
   r.elements.clearCaptions.onclick();
   assert.equal(r.captions.length, 0);
@@ -848,4 +848,17 @@ test('a Realtime reconnect drops unfinished text and keeps listening', async () 
   assert.equal(r.elements.status.textContent, 'Listening · transcription reconnected.');
   assert.equal(r.elements.stop.disabled, false);
   await r.elements.stop.onclick();
+});
+
+test('Answer length starts at Standard and is sent when settings are applied', async () => {
+  let settings;
+  const { elements } = renderer({ configure: async input => {
+    settings = input;
+    return { answersAvailable: true };
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.answerLength.value, 'standard');
+  elements.answerLength.value = 'long';
+  await elements.apply.onclick();
+  assert.equal(settings.answerLength, 'long');
 });
