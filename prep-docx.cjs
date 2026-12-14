@@ -3,20 +3,23 @@ const { crc32 } = require('node:zlib');
 const WORD = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const MAX_BYTES = 4 * 1024 * 1024;
 
+// Validation messages that are safe and useful to show to the user.
+class PrepError extends Error {}
+
 function validatePairs(pairs) {
-  if (!Array.isArray(pairs) || pairs.length > 100) throw new Error('Use up to 100 prepared questions.');
+  if (!Array.isArray(pairs) || pairs.length > 100) throw new PrepError('Use up to 100 prepared questions.');
   pairs.forEach((pair, index) => {
     const item = 'Prepared question ' + (index + 1);
-    if (!pair || typeof pair.question !== 'string' || typeof pair.answer !== 'string') throw new Error(item + ' is invalid.');
-    if (!pair.question.trim()) throw new Error(item + ' has no question text. Add a question or delete it.');
-    if (pair.question.length > 2000) throw new Error(item + ' is longer than 2,000 characters.');
-    if (pair.answer.length > 6000) throw new Error(item + ' has an answer longer than 6,000 characters.');
+    if (!pair || typeof pair.question !== 'string' || typeof pair.answer !== 'string') throw new PrepError(item + ' is invalid.');
+    if (!pair.question.trim()) throw new PrepError(item + ' has no question text. Add a question or delete it.');
+    if (pair.question.length > 2000) throw new PrepError(item + ' is longer than 2,000 characters.');
+    if (pair.answer.length > 6000) throw new PrepError(item + ' has an answer longer than 6,000 characters.');
   });
   return pairs.map(({ question, answer }) => ({ question: question.trim(), answer: answer.trim() }));
 }
 
 function paragraph(text, style) {
-  const escaped = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+  const escaped = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, '')
     .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const runs = escaped.split(/\r?\n/).map(line => '<w:t xml:space="preserve">' + line + '</w:t>');
   return '<w:p>' + (style ? '<w:pPr><w:pStyle w:val="' + style + '"/></w:pPr>' : '') +
@@ -72,19 +75,19 @@ function exportPrep(pairs) {
 }
 
 async function importPrep(buffer) {
-  if (buffer.length > MAX_BYTES) throw new Error('Choose a DOCX file smaller than 4 MB.');
+  if (buffer.length > MAX_BYTES) throw new PrepError('Choose a DOCX file smaller than 4 MB.');
   const archive = await require('unzipper').Open.buffer(buffer);
   const document = archive.files.find(entry => entry.path === 'word/document.xml');
-  if (!document || document.uncompressedSize > MAX_BYTES) throw new Error('The file has no readable Word document.');
+  if (!document || document.uncompressedSize > MAX_BYTES) throw new PrepError('The file has no readable Word document.');
   const chunks = [];
   let size = 0;
   for await (const chunk of document.stream()) {
     size += chunk.length;
-    if (size > MAX_BYTES) throw new Error('The Word document is too large.');
+    if (size > MAX_BYTES) throw new PrepError('The Word document is too large.');
     chunks.push(chunk);
   }
   const xml = Buffer.concat(chunks).toString('utf8');
-  if (/<!DOCTYPE/i.test(xml)) throw new Error('Unsupported Word document.');
+  if (/<!DOCTYPE/i.test(xml)) throw new PrepError('Unsupported Word document.');
   const { DOMParser } = require('@xmldom/xmldom');
   const parsed = new DOMParser({ errorHandler: (_level, message) => { throw new Error(message); } })
     .parseFromString(xml, 'application/xml');
@@ -101,8 +104,8 @@ async function importPrep(buffer) {
       current.answer += (current.answer ? '\n' : '') + answer;
     }
   }
-  if (!pairs.length) throw new Error('Use Q: and A: labels in the Word document.');
+  if (!pairs.length) throw new PrepError('Use Q: and A: labels in the Word document.');
   return validatePairs(pairs);
 }
 
-module.exports = { exportPrep, importPrep, validatePairs, MAX_BYTES };
+module.exports = { exportPrep, importPrep, validatePairs, MAX_BYTES, PrepError };

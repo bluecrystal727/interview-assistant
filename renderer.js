@@ -6,13 +6,14 @@ const answerKeyInputs = { openai: ui.key, claude: ui.claudeKey, gemini: ui.gemin
 const answerModelDrafts = new Map();
 let answerModels = {};
 const sessionLog = [];
-const microphoneTranscript = [];
 let conversationSequence = 0;
-let microphone;
-let microphoneSource;
-let microphoneRecorder;
-let microphoneQueue = Promise.resolve();
-let microphonePending = 0;
+// The AI's answer stands in for the candidate's statement. Each answer ends the interviewer's
+// turn: audio after it starts a new paragraph, and screen captions shown then are finished.
+let lastAnswerSequence = 0;
+// Finished screen captions that may still be visible above newer text: { text, key, seenAt }.
+let screenContext;
+// Capture time of the latest screen caption reading.
+let lastScreenAt;
 let resettingInterview = false;
 let prepPairs = [];
 let selectedPrep = -1;
@@ -34,12 +35,13 @@ let silentGain;
 let epoch = 0;
 let answerId = 0;
 let history = [];
-let interviewerSegments = [];
-let audioParagraphs = [];
-let captionStartSequence = 0;
+let audioParagraph;
 let newInterviewerText = false;
 const audioCommitTiming = new Map();
 let latestQuestion = '';
+// The question the app put in the question box. While the box still holds it, Ask AI and the
+// shortcut answer the newest caption instead, so a stale question is never answered twice.
+let filledQuestion = '';
 let latestInterviewerCommit = 0;
 let clearedThrough = 0;
 const transcriptDeltas = new Map();
@@ -73,7 +75,6 @@ function updateCaptureControls() {
   const audioBusy = audioActive || audioOpening;
   ui.listen.disabled = !configured || !audioAvailable || audioBusy || screenActive;
   ui.testAudio.disabled = audioBusy || screenActive;
-  ui.microphoneTranscription.disabled = audioBusy;
   ui.selectScreen.disabled = audioBusy || selectingScreen;
 }
 
@@ -101,7 +102,7 @@ function addCaption(text) {
   caption.title = 'Get a short answer';
   caption.textContent = text;
   caption.onclick = () => {
-    ui.question.value = entry.text;
+    fillQuestion(entry.text);
     return answer('short', entry.text);
   };
   ui.transcript.append(caption);
@@ -135,9 +136,11 @@ function markScreenSeen(entry, at) {
 function recordScreenCaption(text, at = Date.now(), afterReply = false) {
   const key = captionKey(text);
   if (!key) return;
+  lastScreenAt = at;
   const repeat = key === lastScreenKey;
   lastScreenKey = key;
   if (afterReply) return startScreenCaption(text, at);
+  if (recordAfterAnswer(text, at)) return;
   // Repeated OCR readings only match captions that are still on screen, so a question
   // asked again later is recorded again. A caption that was not visible during the candidate's
   // reply has been replaced, as in apps that show one speaker at a time.
@@ -165,6 +168,44 @@ function recordScreenCaption(text, at = Date.now(), afterReply = false) {
   showScreenCaption(last, updated, at);
 }
 
+// After an answer, the captions shown then are finished but can stay on screen above the
+// interviewer's next words. Align the frame with them and the open caption, and record only the
+// words after them. Returns false when the frame does not continue them.
+function recordAfterAnswer(text, at) {
+  if (!screenContext) return false;
+  if (at - screenContext.seenAt >= screenCaptionVisibleMs) {
+    screenContext = undefined;
+    return false;
+  }
+  const last = lastScreenCaption;
+  const merged = mergeScreenCaption(last ? screenContext.text + ' ' + last.text : screenContext.text, text);
+  const current = merged ? textAfter(merged.text, screenContext.key) : null;
+  if (current === null) return false;
+  screenContext.seenAt = at;
+  if (!captionKey(current) || current === last?.text) {
+    if (last) markScreenSeen(last, at);
+    return true;
+  }
+  if (last) showScreenCaption(last, current, at);
+  else startScreenCaption(current, at);
+  return true;
+}
+
+// The candidate answers now: the screen captions visible in the latest readings are finished.
+function finishScreenCaptions(at = lastScreenAt) {
+  if (at === undefined) return;
+  const visible = history.filter(entry => entry.screenKey && at - entry.screenSeenAt < screenCaptionVisibleMs).slice(-3);
+  if (!visible.length) return;
+  const text = visible.map(entry => entry.text).join(' ');
+  screenContext = { text, key: captionKey(text), seenAt: at };
+  lastScreenCaption = undefined;
+}
+
+function endInterviewerTurn(sequence) {
+  lastAnswerSequence = sequence;
+  finishScreenCaptions();
+}
+
 function startScreenCaption(text, at) {
   lastScreenCaption = addCaption(text);
   screenTurnEndedAt = undefined;
@@ -181,7 +222,7 @@ function showScreenCaption(entry, text, at) {
 
 function resetScreenCaptions() {
   lastScreenKey = '';
-  lastScreenCaption = lastScreenEntry = screenTurnEndedAt = undefined;
+  lastScreenCaption = lastScreenEntry = screenTurnEndedAt = screenContext = lastScreenAt = undefined;
   screenCandidateBlocks = [];
 }
 
@@ -193,11 +234,13 @@ function recordCandidateCaption(text, key) {
   for (const block of screenCandidateBlocks) {
     const merged = mergeScreenCaption(block.text, text);
     if (merged?.added === 0) return false;
-    if (merged && !extended) extended = { block, text: merged.text };
+    // A one-for-one change of the newest words is a caption revision or OCR jitter, not new speech.
+    if (merged && !extended) extended = { block, text: merged.text, revisedOnly: merged.added <= merged.revised };
   }
   if (extended) {
     extended.block.text = extended.text.slice(-2000);
     extended.block.key = captionKey(extended.block.text);
+    if (extended.revisedOnly) return false;
   } else {
     screenCandidateBlocks.push({ text, key });
     if (screenCandidateBlocks.length > 8) screenCandidateBlocks.shift();
@@ -229,7 +272,7 @@ async function scanScreen(generation) {
       // Interviewer text above a candidate caption was said before it.
       recordScreenCaption(group.text, at, screenTurnEndedAt !== undefined && index > lastReply);
     });
-    if (result?.cursorNear) screenStatus('Move the pointer away from the scan area to resume.');
+    if (result?.cursorNear) screenStatus('Text under the pointer is skipped. Move it off the captions to read them.');
     else if (result?.resized) screenStatus('The selected window changed size. Select the region again.');
     else if (result?.unavailable) screenStatus('Selected window unavailable. Restore it or select again.');
     else if (result) screenStatus(foundInterviewer ? 'Screen text detected' : 'Waiting for interviewer text.');
@@ -294,43 +337,51 @@ function encodeWav(samples, sampleRate) {
   return buffer;
 }
 
-async function answer(command = 'short', question = ui.question.value.trim() || latestQuestion, auto = false) {
+function fillQuestion(text) {
+  ui.question.value = text;
+  filledQuestion = text.trim();
+}
+
+// Whether the question box is empty or still holds the question the app put there.
+function questionBoxFree() {
+  const typed = ui.question.value.trim();
+  return !typed || typed === filledQuestion;
+}
+
+// A question typed or edited by the user, or else the newest caption.
+function askedQuestion() {
+  return questionBoxFree() ? latestQuestion || ui.question.value.trim() : ui.question.value.trim();
+}
+
+async function answer(command = 'short', question = askedQuestion(), auto = false) {
   clearTimeout(autoTimer);
   if (resettingInterview) return;
   if (!question) return status('Enter or capture a question first.');
   newInterviewerText = false;
-  if (!auto && !ui.question.value.trim()) ui.question.value = question;
+  if (!auto && questionBoxFree()) fillQuestion(question);
   // Leave the prep pane alone during auto-answers and while the user is working in it.
   const editingPrep = [ui.prepSearch, ui.prepQuestion, ui.prepAnswer].includes(document.activeElement);
   if (prepPairs.length && !auto && !editingPrep) matchPrep(question);
+  // Asking ends the interviewer's turn, also when only a prepared answer is shown.
+  const turnStart = ++conversationSequence;
+  endInterviewerTurn(turnStart);
   if (!answersAvailable) return status('Add an API key in Session setup to generate a live answer.');
   const id = ++answerId;
-  const turnStart = ++conversationSequence;
-  const previousTurn = sessionLog.at(-1);
-  if (previousTurn && previousTurn.end === undefined) previousTurn.end = turnStart;
   ui.output.textContent = '';
   ui.output.scrollTop = 0;
   ui.copyAnswer.disabled = true;
   ui.cancel.disabled = false;
   status('Generating answer…');
   try {
-    const recentTurns = sessionLog.slice(-3);
-    const previousTurns = recentTurns.map(({ question, response, start, end }) => {
-      const spoken = microphoneTranscript.filter(segment => !segment.echo && segment.sequence > start && segment.sequence < end)
-        .map(segment => segment.text).join('\n').slice(0, 750);
-      return { question: question.slice(0, 500), response: response.slice(0, 1500), spoken };
-    });
-    const candidateTranscript = microphoneTranscript.filter(({ sequence, echo }) =>
-      !echo && !recentTurns.some(({ start, end }) => sequence > start && sequence < end))
-      .slice(-2).map(({ text }) => text.slice(0, 400)).join('\n');
+    const previousTurns = sessionLog.slice(-3).map(({ question, response }) =>
+      ({ question: question.slice(0, 500), response: response.slice(0, 1500) }));
     const result = await window.assistant.answer({
       id, question, command, history: history.slice(-3).map(entry => entry.text).join('\n'), previousTurns,
-      candidateTranscript,
     });
     if (id === answerId) {
       const response = ui.output.textContent.trim();
       if (!result.cancelled && response) {
-        sessionLog.push({ question, response, start: turnStart });
+        sessionLog.push({ question, response });
         if (ui.sessionLog.open) refreshLog();
       }
       status(result.cancelled ? 'Answer cancelled.' : 'Answer ready.');
@@ -378,48 +429,20 @@ function segmentTiming({ start, end }, sequence) {
 }
 
 function resetAudioParagraphs() {
-  interviewerSegments = [];
-  audioParagraphs = [];
-  captionStartSequence = conversationSequence;
+  audioParagraph = undefined;
   newInterviewerText = false;
 }
 
-function refreshAudioParagraphs() {
-  const candidates = microphoneTranscript.filter(segment => segment.sequence > captionStartSequence);
-  for (const candidate of candidates) {
-    // Playback can bleed into the microphone. Recheck when either track finishes transcribing.
-    if (candidate.key.split(' ').length < 3) continue;
-    const overlapping = interviewerSegments.filter(segment => segment.start < candidate.end && candidate.start < segment.end);
-    const playback = overlapping.map(segment => segment.key).join(' ');
-    candidate.echo = containsWords(playback, candidate.key) ||
-      overlapping.some(segment => sameScreenText(segment.key, candidate.key));
-  }
-  const spoken = candidates.filter(segment => !segment.echo).sort((first, second) => first.end - second.end);
-  const groups = [];
-  let nextCandidate = 0;
-  let paragraph;
-  for (const segment of interviewerSegments) {
-    const afterReply = spoken[nextCandidate]?.end <= segment.start;
-    while (spoken[nextCandidate]?.end <= segment.start) nextCandidate++;
-    if (!paragraph || afterReply) {
-      paragraph = { sequence: segment.sequence, text: segment.text };
-      groups.push(paragraph);
-    } else paragraph.text += ' ' + segment.text;
-  }
-
-  let common = 0;
-  while (common < groups.length && audioParagraphs[common]?.sequence === groups[common].sequence) {
-    updateCaption(audioParagraphs[common].entry, groups[common].text);
-    common++;
-  }
-  for (const { entry } of audioParagraphs.splice(common)) {
-    const index = history.indexOf(entry);
-    if (index === -1) continue;
-    history.splice(index, 1);
-    entry.caption.remove();
-  }
-  for (const group of groups.slice(common)) {
-    audioParagraphs.push({ sequence: group.sequence, entry: addCaption(group.text) });
+// Interviewer audio joins the current paragraph until the candidate answers, when the next
+// words start a new one. A size limit keeps a question from carrying the whole interview.
+function addAudioSegment(sequence, text) {
+  const paragraph = audioParagraph;
+  if (!paragraph || (paragraph.sequence < lastAnswerSequence && lastAnswerSequence < sequence) ||
+      paragraph.entry.text.length + text.length + 1 > screenCaptionMaxLength) {
+    audioParagraph = { sequence, entry: addCaption(text) };
+  } else {
+    paragraph.sequence = sequence;
+    updateCaption(paragraph.entry, paragraph.entry.text + ' ' + text);
   }
   displayLatestCaption();
   if (ui.sessionLog.open) refreshLog();
@@ -430,8 +453,7 @@ function recordInterviewerSegment(text, final, sequence, timing, canAutoAnswer =
   const caption = captionText(text);
   const key = captionKey(caption);
   if (key) {
-    interviewerSegments.push({ ...timing, sequence, text: caption, key });
-    refreshAudioParagraphs();
+    addAudioSegment(sequence, caption);
     newInterviewerText = true;
   }
   status(key ? 'Listening · transcript updated.' : 'Listening to system audio · waiting for speech.');
@@ -455,45 +477,45 @@ function scheduleAutoAnswer(sequence) {
   }, autoAnswerDelayMs);
 }
 
-function failRealtime(source, sessionEpoch, error) {
+function failRealtime(sessionEpoch, error) {
   if (sessionEpoch !== epoch) return;
-  if (source === 'microphone') {
-    if (microphone) closeMicrophone(sessionEpoch, 'Mic transcription failed');
-  } else {
-    stopListening().catch(report);
-    report(error);
-  }
+  stopListening().catch(report);
+  report(error);
 }
 
-function sendRealtimeAudio(source, sessionEpoch, data) {
-  const input = { source, id: sessionEpoch };
+function sendRealtimeAudio(sessionEpoch, data) {
+  const input = { source: 'interviewer', id: sessionEpoch };
   if (data.type === 'audio') input.pcm = data.pcm;
   else if (data.type === 'commit' || data.type === 'boundary') {
     input.sequence = ++conversationSequence;
     input.final = data.final;
     input.boundary = data.type === 'boundary';
     audioCommitTiming.set(input.sequence, segmentTiming(data, input.sequence));
-    if (source === 'interviewer') latestInterviewerCommit = input.sequence;
+    latestInterviewerCommit = input.sequence;
   } else return;
-  void window.assistant.realtimeAudio(input).catch(error => failRealtime(source, sessionEpoch, error));
+  void window.assistant.realtimeAudio(input).catch(error => failRealtime(sessionEpoch, error));
 }
 
 window.assistant.onRealtimeTranscription(({ source, id, type, itemId, text, final, sequence, message }) => {
-  if (epoch !== id) return;
-  if (type === 'error') return failRealtime(source, id, new Error(message));
-  if (type === 'delta' && source === 'interviewer') {
+  if (epoch !== id || source !== 'interviewer') return;
+  if (type === 'error') return failRealtime(id, new Error(message));
+  if (type === 'reconnecting') {
+    // Audio sent before the drop is not transcribed. Its pending results never arrive.
+    audioCommitTiming.clear();
+    transcriptDeltas.clear();
+    showLatestQuestion();
+    return status('Transcription connection dropped. Reconnecting…');
+  }
+  if (type === 'reconnected') return status('Listening · transcription reconnected.');
+  if (type === 'delta') {
     transcriptDeltas.set(itemId, ((transcriptDeltas.get(itemId) || '') + text).slice(-16000));
     showLatestQuestion();
   } else if (type === 'transcript') {
     const timing = audioCommitTiming.get(sequence);
     audioCommitTiming.delete(sequence);
-    if (source === 'microphone') {
-      if (microphoneRecorder && timing) recordMicrophoneSegment(text, sequence, timing);
-    } else {
-      transcriptDeltas.delete(itemId);
-      recordInterviewerSegment(text, final, sequence, timing);
-      showLatestQuestion();
-    }
+    transcriptDeltas.delete(itemId);
+    recordInterviewerSegment(text, final, sequence, timing);
+    showLatestQuestion();
   }
 });
 
@@ -511,10 +533,6 @@ function stopListening() {
 async function releaseAudio() {
   epoch++;
   clearTimeout(autoTimer);
-  stopMicrophone();
-  microphoneQueue = Promise.resolve();
-  microphonePending = 0;
-  ui.microphoneState.textContent = 'Mic off';
   queued = 0;
   speaking = false;
   audioCommitTiming.clear();
@@ -767,12 +785,8 @@ ui.savePrep.onclick = async () => {
 };
 
 function logText() {
-  const answers = sessionLog.map(({ question, response }, index) =>
-    `${index + 1}. Question\n${question}\n\nAI draft\n${response}`).join('\n\n');
-  const spoken = microphoneTranscript.filter(segment => !segment.echo);
-  const candidate = spoken.length
-    ? 'Candidate microphone transcript\n' + spoken.map(({ text }) => text).join('\n') : '';
-  return [answers, candidate].filter(Boolean).join('\n\n');
+  return sessionLog.map(({ question, response }, index) =>
+    `${index + 1}. Question\n${question}\n\nAI answer\n${response}`).join('\n\n');
 }
 function refreshLog() {
   const text = logText();
@@ -791,9 +805,8 @@ ui.newInterview.onclick = async () => {
       screenActive || selectingScreen ? stopScreen() : Promise.resolve(),
     ]);
     sessionLog.length = 0;
-    microphoneTranscript.length = 0;
     ui.clearCaptions.onclick();
-    ui.question.value = '';
+    fillQuestion('');
     ui.output.textContent = '';
     ui.copyAnswer.disabled = ui.cancel.disabled = true;
     refreshLog();
@@ -818,94 +831,6 @@ ui.alwaysOnTop.onclick = async () => {
   } catch (error) { report(error); }
   finally { ui.alwaysOnTop.disabled = false; }
 };
-
-function stopMicrophone() {
-  microphoneSource?.disconnect();
-  microphoneRecorder?.disconnect();
-  microphone?.getTracks().forEach(track => {
-    track.onended = null;
-    track.stop();
-  });
-  microphone = microphoneSource = microphoneRecorder = undefined;
-}
-
-// Stops the microphone during listening and shows why.
-function closeMicrophone(sessionEpoch, message) {
-  stopMicrophone();
-  if (realtimeTranscription) {
-    void window.assistant.stopRealtimeTranscription({ source: 'microphone', id: sessionEpoch }).catch(() => {});
-  }
-  ui.microphoneState.textContent = message;
-}
-
-function recordMicrophoneSegment(text, sequence, timing) {
-  ui.microphoneState.textContent = 'Mic listening';
-  const transcript = captionText(text);
-  const key = captionKey(transcript);
-  if (!key) return;
-  microphoneTranscript.push({ ...timing, sequence, text: transcript, key });
-  refreshAudioParagraphs();
-}
-
-async function startMicrophone(sessionEpoch) {
-  ui.microphoneState.textContent = 'Opening mic…';
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      video: false,
-    });
-    if (sessionEpoch !== epoch) {
-      stream.getTracks().forEach(track => track.stop());
-      return;
-    }
-    microphone = stream;
-    const tracks = stream.getAudioTracks();
-    if (!tracks.length) throw new Error('No microphone track.');
-    if (realtimeTranscription) {
-      await window.assistant.startRealtimeTranscription({ source: 'microphone', id: sessionEpoch });
-      if (sessionEpoch !== epoch) return;
-      if (tracks.every(track => track.readyState === 'ended')) throw new Error('Microphone disconnected.');
-    }
-    microphoneSource = audioContext.createMediaStreamSource(new MediaStream(tracks));
-    const activeRecorder = new AudioWorkletNode(audioContext, 'segment-recorder', {
-      processorOptions: { streaming: realtimeTranscription },
-    });
-    microphoneRecorder = activeRecorder;
-    microphoneSource.connect(activeRecorder).connect(silentGain);
-    activeRecorder.port.onmessage = ({ data }) => {
-      if (sessionEpoch !== epoch || microphoneRecorder !== activeRecorder) return;
-      if (realtimeTranscription) return sendRealtimeAudio('microphone', sessionEpoch, data);
-      if (!data.samples) return;
-      if (microphonePending >= 4) {
-        ui.microphoneState.textContent = 'Mic transcription delayed';
-        return;
-      }
-      microphonePending++;
-      const sequence = ++conversationSequence;
-      microphoneQueue = microphoneQueue.then(async () => {
-        try {
-          if (sessionEpoch !== epoch || microphoneRecorder !== activeRecorder) return;
-          const text = (await window.assistant.transcribe(encodeWav(data.samples, data.sampleRate))).trim();
-          if (text && sessionEpoch === epoch && microphoneRecorder === activeRecorder) {
-            recordMicrophoneSegment(text, sequence, segmentTiming(data, sequence));
-          }
-        } catch {
-          if (sessionEpoch === epoch && microphoneRecorder === activeRecorder) ui.microphoneState.textContent = 'Mic transcription failed';
-        } finally {
-          if (sessionEpoch === epoch) microphonePending--;
-        }
-      });
-    };
-    const disconnected = () => {
-      if (sessionEpoch === epoch && microphoneRecorder === activeRecorder) closeMicrophone(sessionEpoch, 'Mic disconnected');
-    };
-    activeRecorder.onprocessorerror = disconnected;
-    for (const track of tracks) track.onended = disconnected;
-    ui.microphoneState.textContent = 'Mic listening';
-  } catch {
-    if (sessionEpoch === epoch) closeMicrophone(sessionEpoch, 'Mic unavailable');
-  }
-}
 
 async function startListening(testOnly = false) {
   if (audioActive || audioOpening || screenActive) return;
@@ -967,7 +892,7 @@ async function startListening(testOnly = false) {
       } else if (event.data.type === 'speech') {
         speaking = event.data.speaking;
         if (speaking) clearTimeout(autoTimer);
-      } else if (streaming) sendRealtimeAudio('interviewer', sessionEpoch, event.data);
+      } else if (streaming) sendRealtimeAudio(sessionEpoch, event.data);
       else if (!testOnly) enqueue(event.data, sessionEpoch);
     };
     for (const track of capture.getTracks()) track.onended = () => {
@@ -979,10 +904,6 @@ async function startListening(testOnly = false) {
     await audioContext.resume();
     if (sessionEpoch !== epoch) return;
     if (audioContext.state !== 'running') throw new Error('Audio processing did not start. Stop and try listening again.');
-    // The microphone is opt-in: it records the candidate and may upload their speech.
-    if (!testOnly && ui.microphoneTranscription.checked && navigator.mediaDevices.getUserMedia) {
-      void startMicrophone(sessionEpoch);
-    }
     ui.stop.disabled = false;
     if (testOnly) {
       status('Testing system audio. Play a spoken question and check the meter. Nothing is uploaded.');
@@ -1050,7 +971,7 @@ ui.question.onkeydown = event => {
   }
 };
 ui.useLatest.onclick = () => {
-  ui.question.value = latestQuestion;
+  fillQuestion(latestQuestion);
   ui.question.focus();
 };
 ui.auto.onchange = () => { if (!ui.auto.checked) clearTimeout(autoTimer); };

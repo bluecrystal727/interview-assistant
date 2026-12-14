@@ -74,9 +74,6 @@
     <button id="selectScreen" class="secondary">Select screen text</button>
     <button id="stopScreen" class="secondary" disabled>Stop screen text</button>
     <label class="check"><input type="checkbox" id="auto" disabled> Auto-answer</label>
-    <label class="check" title="Transcribe your microphone for follow-up context and the session log. With OpenAI speech-to-text, your speech is sent to OpenAI.">
-      <input type="checkbox" id="microphoneTranscription"> Transcribe my mic
-    </label>
     <label class="check" title="Enable overlay opacity and request Windows capture exclusion">
       <input type="checkbox" id="transparentMode" disabled> Transparent mode
     </label>
@@ -89,7 +86,6 @@
   <div class="status-bar">
     <p id="status" role="status">Open Session setup and apply your speech-to-text settings.</p>
     <p id="audioState">Audio stopped</p>
-    <p id="microphoneState">Mic off</p>
     <p id="screenState" role="status">Screen text off</p>
   </div>
   <main id="interviewColumns">

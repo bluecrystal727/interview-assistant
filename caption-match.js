@@ -76,11 +76,30 @@ function similarWord(first, second) {
   return editDistance(a, b, limit) <= limit;
 }
 
-// A looser test for one word swapped for another between two matching words.
+// Characters that caption fonts make easy to misread as each other.
+const confusableGroups = ['il1|!tfj', 'o0ceaq', 'mnr', 'uvwy', 'bh68', 'g9q', 's5', 'z2'];
+const confusable = (a, b) => confusableGroups.some(group => group.includes(a) && group.includes(b));
+
+// Edit distance in half steps: swapping look-alike characters costs 1, any other change 2.
+function ocrDistance(first, second) {
+  let previous = Array.from({ length: second.length + 1 }, (_, j) => j * 2);
+  for (let i = 1; i <= first.length; i++) {
+    const current = [i * 2];
+    for (let j = 1; j <= second.length; j++) {
+      const swap = first[i - 1] === second[j - 1] ? 0 : confusable(first[i - 1], second[j - 1]) ? 1 : 2;
+      current[j] = Math.min(previous[j] + 2, current[j - 1] + 2, previous[j - 1] + swap);
+    }
+    previous = current;
+  }
+  return previous[second.length];
+}
+
+// A looser test for one word swapped for another between two matching words. OCR changes
+// characters that look alike, so "project" and "product" are different words, not a misreading.
 function lookAlikeWord(first, second) {
   if (first.meaningful || second.meaningful) return false;
-  const limit = Math.max(1, Math.floor(Math.max(first.ocr.length, second.ocr.length) / 2));
-  return editDistance(first.ocr, second.ocr, limit) <= limit;
+  const length = Math.max(first.ocr.length, second.ocr.length);
+  return ocrDistance(first.ocr, second.ocr) <= Math.min(length, length >= 8 ? 4 : 2);
 }
 
 const maxRevisedWords = 4;
@@ -169,7 +188,17 @@ function mergeScreenCaption(previous, next) {
       }
       const enough = pairs.length >= Math.ceil(tailLength * 0.6) &&
         (pairs.length >= 2 || (tailLength === 1 && oldWords[start].word.length >= 6));
-      if (!enough || revised > maxRevisedWords) continue;
+      // A last word that grows, such as "i" to "is", is still being typed, not revised.
+      const [lastOld, lastNew] = pairs.at(-1);
+      const growing = lastOld === tailLength - 2 &&
+        newWords[lead + lastNew + 1]?.word.startsWith(oldWords[rows - 1].word) ? 1 : 0;
+      const changed = revised - growing;
+      // A correction fixes a word or, in a long caption, two, and keeps the rest. A larger change
+      // is new speech, such as a new short question sharing a few words with the previous one,
+      // and must not replace it. A changed last word is ambiguous, so it needs a longer caption.
+      const trailing = changed && pairs.at(-1)[0] < tailLength - 1 - growing;
+      if (!enough || revised > maxRevisedWords || changed > (pairs.length >= 8 ? 2 : 1) ||
+          (trailing && pairs.length < 6)) continue;
       // Pairs are sorted and start at 0, so every finished word is kept when the pair for the
       // last finished word is in place.
       const lastFinished = finished - start;
@@ -224,6 +253,8 @@ function candidateLabel(line, selfName) {
 
 // A standalone name has capitalized words of two or more letters and no sentence punctuation.
 const nameLine = /^\p{Lu}[\p{L}\p{M}'’.-]+(?:,? \p{Lu}[\p{L}\p{M}'’.-]+){0,3}$/u;
+// A speaker label before the caption text: capitalized name words and a colon, as in "Dana Smith:".
+const speakerLabel = /^\p{Lu}[\p{L}\p{M}.'’-]*(?: \p{Lu}[\p{L}\p{M}.'’-]*){0,3}\s*(?:\([^()]{1,30}\))?\s*[:：]\s*/u;
 
 function filterInterviewerCaption(frame, previous = {}, selfName = '') {
   const groups = [];
@@ -239,9 +270,10 @@ function filterInterviewerCaption(frame, previous = {}, selfName = '') {
   };
   let leading = true;
   const priorSelfKey = captionKey(previous.selfText || '');
-  for (const raw of frame.split(/\r?\n/)) {
-    const line = raw.replace(/\s+\+\s+/g, ' ').trim();
-    if (!line) continue;
+  // Interviewer names seen on their own line. Names are not caption text.
+  const speakers = new Set(previous.speakers);
+  const lines = frame.split(/\r?\n/).map(raw => raw.replace(/\s+\+\s+/g, ' ').trim()).filter(Boolean);
+  for (const [index, line] of lines.entries()) {
     const label = candidateLabel(line, selfName);
     if (label) {
       self = startGroup = true;
@@ -250,25 +282,49 @@ function filterInterviewerCaption(frame, previous = {}, selfName = '') {
       append(label.text, true);
       continue;
     }
-    // A visible speaker label ends the candidate's wrapped caption.
+    // A visible speaker label ends the candidate's wrapped caption. Labels are names: up to four
+    // words starting with a capital, so a sentence such as "the answer is: yes" is not one.
     const name = speakerName(line);
-    if (/^[\p{L}][\p{L}\p{M}.'’ -]{0,59}(?:\([^()]{1,30}\))?\s*[:：]/u.test(line) ||
-        (nameLines && name.length <= 40 && nameLine.test(name) && !/[.]$/.test(name))) {
+    // A name line labels the text below it. Before the candidate's own name line is seen, only a
+    // known name, or one at the top of the frame above caption text, counts as a label.
+    const nameShaped = name.length <= 40 && nameLine.test(name) && !/[.]$/.test(name);
+    const standaloneName = nameShaped && (nameLines || speakers.has(name.toLowerCase()) ||
+      (index === 0 && !self && lines.length > 1));
+    if (/^[\p{Lu}\p{Lo}][\p{L}\p{M}.'’-]*(?: [\p{L}\p{M}.'’-]+){0,3}\s*(?:\([^()]{1,30}\))?\s*[:：]/u.test(line) ||
+        standaloneName) {
       self = false;
       leading = false;
+    }
+    // A name line is a label when caption text follows it, or when the name was a label before.
+    // A short last line, such as "Hello Alex", stays text until it is seen above a caption.
+    if (standaloneName && (index < lines.length - 1 || speakers.has(name.toLowerCase()))) {
+      speakers.add(name.toLowerCase());
+      continue;
     }
     const key = captionKey(line);
     if (self || (leading && key && containsWords(priorSelfKey, key))) append(line, true);
     else {
       leading = false;
-      append(line, false);
+      append(line.replace(speakerLabel, ''), false);
     }
   }
   const lastSelf = groups.findLast(group => group.self);
-  return { groups, self, nameLines, selfText: lastSelf?.text || previous.selfText || '' };
+  return {
+    groups, self, nameLines, selfText: lastSelf?.text || previous.selfText || '', speakers: [...speakers].slice(-20),
+  };
+}
+
+// The text after its leading words when they read as key, or null when they differ.
+function textAfter(text, key) {
+  const words = captionWords(text);
+  const count = key ? key.split(' ').length : 0;
+  if (words.slice(0, count).map(token => token.word).join(' ') !== key) return null;
+  return count < words.length ? text.slice(words[count].index) : '';
 }
 
 if (typeof module === 'object') {
-  module.exports = { captionKey, containsWords, sameScreenText, mergeScreenCaption, captionShows, filterInterviewerCaption };
+  module.exports = {
+    captionKey, containsWords, sameScreenText, mergeScreenCaption, captionShows, filterInterviewerCaption, textAfter,
+  };
 }
 

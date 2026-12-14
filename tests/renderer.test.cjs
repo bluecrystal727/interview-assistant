@@ -102,44 +102,25 @@ function renderer({ display, moduleLoad, close, selectScreen, stopScreen, screen
     get audioRequests() { return audioRequests; } };
 }
 
-test('microphone speech reaches the log and candidate context without blank audio markers', async () => {
+test('AI answers stand in for the candidate in the log and follow-up context', async () => {
   const r = renderer();
-  const micTrack = { stop() { this.stopped = true; } };
-  r.context.micTrack = micTrack;
-  vm.runInContext(`navigator.mediaDevices.getUserMedia = async () =>
-    ({ getTracks: () => [micTrack], getAudioTracks: () => [micTrack] });`, r.context);
-  r.elements.microphoneTranscription.checked = true;
+  vm.runInContext("window.assistant.answer = async input => { ui.output.textContent = 'Answer to ' + input.question; return { cancelled: false }; }", r.context);
   await r.elements.apply.onclick();
-  await r.elements.listen.onclick();
-  const systemRecorder = vm.runInContext('recorder', r.context);
-  const micRecorder = vm.runInContext('microphoneRecorder', r.context);
-  assert.notEqual(micRecorder, systemRecorder);
-  const data = { samples: new Float32Array(16000), sampleRate: 16000, final: true };
-  vm.runInContext("window.assistant.transcribe = async () => '[BLANK_AUDIO]'", r.context);
-  micRecorder.port.onmessage({ data });
-  await vm.runInContext('microphoneQueue', r.context);
   vm.runInContext('refreshLog()', r.context);
   assert.equal(r.elements.exportLog.disabled, true);
-  assert.equal(vm.runInContext('logText()', r.context), '');
-  r.elements.sessionLog.open = true;
-  vm.runInContext("window.assistant.transcribe = async () => 'My[BLANK_AUDIO]microphone answer'", r.context);
-  micRecorder.port.onmessage({ data });
-  await vm.runInContext('microphoneQueue', r.context);
-  assert.equal(r.captions.length, 0);
-  assert.equal(r.elements.logEntries.textContent, 'Candidate microphone transcript\nMy microphone answer');
-  r.context.exports = [];
-  vm.runInContext('window.assistant.sessionFile = async input => { exports.push(input); return true; }', r.context);
-  await r.elements.exportLog.onclick();
-  assert.equal(r.context.exports[0].data, r.elements.logEntries.textContent);
-  vm.runInContext("window.assistant.transcribe = async () => 'Interviewer question?'", r.context);
-  systemRecorder.port.onmessage({ data });
-  await vm.runInContext('queue', r.context);
+  r.elements.question.value = 'Which database?';
   await r.elements.answer.onclick();
-  assert.equal(r.answers[0].question, 'Interviewer question?');
-  assert.equal(r.answers[0].candidateTranscript, 'My microphone answer');
-  assert.doesNotMatch(r.answers[0].history, /microphone/);
-  await r.elements.stop.onclick();
-  assert.equal(micTrack.stopped, true);
+  r.context.sent = [];
+  vm.runInContext("window.assistant.answer = async input => { sent.push(input); ui.output.textContent = 'Second'; return { cancelled: false }; }", r.context);
+  r.elements.question.value = 'Why that one?';
+  await r.elements.answer.onclick();
+  const [request] = r.context.sent;
+  assert.equal(JSON.stringify(request.previousTurns), JSON.stringify([{ question: 'Which database?', response: 'Answer to Which database?' }]));
+  assert.equal('candidateTranscript' in request, false);
+  r.elements.sessionLog.open = true;
+  vm.runInContext('refreshLog()', r.context);
+  assert.equal(r.elements.logEntries.textContent,
+    '1. Question\nWhich database?\n\nAI answer\nAnswer to Which database?\n\n2. Question\nWhy that one?\n\nAI answer\nSecond');
 });
 
 test('Ask AI shows a similar prepared answer before starting the Short live answer', async () => {
@@ -281,31 +262,61 @@ test('screen text suppresses repeated OCR readings and updates overlapping capti
   assert.equal(r.elements.screenState.textContent, 'Screen text off');
   r.elements.question.value = '';
   await r.elements.answer.onclick();
-  assert.equal(r.answers.at(-1).question, 'Interviewer: Why do you want this role?');
+  assert.equal(r.answers.at(-1).question, 'Why do you want this role?');
   assert.deepEqual(r.captions.map(caption => caption.textContent), [
-    'How would you test an API? What would you automate?', 'Interviewer: Why do you want this role?',
+    'How would you test an API? What would you automate?', 'Why do you want this role?',
   ]);
 });
 
-test('unlabeled screen captions stay in one paragraph after a click and omit music cues', async () => {
+test('screen captions after an answer start a new caption while the answered one stays listed', async () => {
   let text;
   let at = 0;
   const r = renderer({ screenText: () => text, screenTime: () => at });
+  await r.elements.apply.onclick();
   await r.elements.selectScreen.onclick();
+  const scan = async frame => {
+    text = frame;
+    at += 500;
+    await vm.runInContext('clearTimeout(screenTimer); scanScreen(screenEpoch)', r.context);
+  };
+  const shown = () => r.captions.map(caption => caption.textContent);
   try {
-    for (const frame of ['My name i', 'My name is', 'My name is + My name is abc', 'My name is abc def',
-      '(upbeat music)', 'I use C++']) {
-      if (!frame.startsWith('My name')) await r.captions.at(-1).onclick();
-      text = frame;
-      at += 500;
-      await vm.runInContext('clearTimeout(screenTimer); scanScreen(screenEpoch)', r.context);
-    }
-    assert.deepEqual(r.captions.map(caption => caption.textContent), [
-      'My name is abc def I use C++',
-    ]);
+    for (const frame of ['My name i', 'My name is', 'My name is + My name is abc', 'My name is abc def']) await scan(frame);
+    assert.deepEqual(shown(), ['My name is abc def']);
+    await r.captions.at(-1).onclick();
+    // The answered caption stays on screen above the interviewer's next words.
+    await scan('My name is abc def (upbeat music)');
+    await scan('My name is abc def');
+    assert.deepEqual(shown(), ['My name is abc def']);
+    await scan('My name is abc def I use C++');
+    await scan('My name is abc def I use C++ every');
+    await scan('name is abc def I use C++ every day');
+    assert.deepEqual(shown(), ['My name is abc def', 'I use C++ every day']);
+    // A later answer finishes that caption too, even with both still visible.
+    r.elements.question.value = 'Typed question';
+    await r.elements.answer.onclick();
+    await scan('My name is abc def I use C++ every day');
+    await scan('My name is abc def I use C++ every day What else');
+    assert.deepEqual(shown(), ['My name is abc def', 'I use C++ every day', 'What else']);
   } finally {
     await r.elements.stopScreen.onclick();
   }
+});
+
+test('a new short question that replaces the previous caption on screen keeps the earlier words', () => {
+  const r = renderer();
+  const record = (text, at) => {
+    r.context.screenSample = { text, at };
+    vm.runInContext('recordScreenCaption(screenSample.text, screenSample.at)', r.context);
+  };
+  record('What stack do you use', 1000);
+  record('What team do you lead', 3000);
+  record('Tell me about yourself', 5000);
+  record('Tell me about your team', 7000);
+  // Without speaker labels the questions share a paragraph, but none replaces another.
+  assert.deepEqual(r.captions.map(caption => caption.textContent), [
+    'What stack do you use What team do you lead Tell me about yourself Tell me about your team',
+  ]);
 });
 
 test('OCR keeps one paragraph across long pauses and rolling text', () => {
@@ -345,8 +356,8 @@ test('Google Meet filters You paragraphs even when the speaker label scrolls awa
       await vm.runInContext('clearTimeout(screenTimer); scanScreen(screenEpoch)', r.context);
     }
     assert.deepEqual(r.captions.map(caption => caption.textContent), [
-      'Interviewer: First tell me about your last project.',
-      'Interviewer: What did you learn? What would you change next time?',
+      'First tell me about your last project.',
+      'What did you learn? What would you change next time?',
     ]);
   } finally {
     await r.elements.stopScreen.onclick();
@@ -490,84 +501,67 @@ test('Realtime captions stream before a turn is final and auto-answer starts on 
   assert.equal(r.captions.length, 1);
 });
 
-test('recruiter text stays together through noise, music, and playback echo, and splits after a spoken reply', async () => {
+test('recruiter text stays together through noise and music, and splits after an answer', async () => {
   const r = renderer({ configure: async () => ({ realtimeTranscription: true, answersAvailable: true }) });
-  r.context.micTrack = { stop() {} };
-  vm.runInContext(`navigator.mediaDevices.getUserMedia = async () =>
-    ({ getTracks: () => [micTrack], getAudioTracks: () => [micTrack] });`, r.context);
-  r.elements.microphoneTranscription.checked = true;
   await r.elements.apply.onclick();
   await r.elements.listen.onclick();
   await new Promise(setImmediate);
+  assert.deepEqual(r.realtimeStarts.map(start => start.source), ['interviewer']);
   const interviewer = vm.runInContext('recorder', r.context);
-  const mic = vm.runInContext('microphoneRecorder', r.context);
   const { id } = r.realtimeStarts[0];
-  const capture = (recorder, start, end) => {
+  const capture = (start, end) => {
     for (const data of [{ type: 'speech', speaking: true }, { type: 'speech', speaking: false },
-      { type: 'commit', start, end, final: true }]) recorder.port.onmessage({ data });
+      { type: 'commit', start, end, final: true }]) interviewer.port.onmessage({ data });
     return r.realtimeFrames.at(-1);
   };
   const transcript = ({ source, sequence }, text) => r.realtimeEvent({
     source, id, type: 'transcript', itemId: 'item-' + sequence, sequence, text, final: true,
   });
-  transcript(capture(interviewer, 10, 20), '[blank caption]');
-  transcript(capture(interviewer, 25, 35), '(upbeat music)');
+  transcript(capture(10, 20), '[blank caption]');
+  transcript(capture(25, 35), '(upbeat music)');
   assert.equal(r.captions.length, 0);
-  transcript(capture(interviewer, 40, 100), 'Walk me through the change.');
-  const noise = capture(mic, 110, 120);
-  const echo = capture(mic, 140, 192);
-  const continuation = capture(interviewer, 130, 200);
-  transcript(noise, '[BLANK_AUDIO]');
-  transcript(echo, 'How did you test it?');
-  transcript(continuation, '(upbeat music) How did you test it? [applause]');
-  transcript(capture(interviewer, 210, 265), 'Explain CI (continuous integration).');
-  assert.deepEqual(r.captions.map(caption => caption.textContent), [
-    'Walk me through the change. How did you test it? Explain CI (continuous integration).',
-  ]);
-  assert.equal(vm.runInContext('logText()', r.context), '');
-  const reply = capture(mic, 290, 350);
-  transcript(capture(interviewer, 355, 390), 'What would you do differently?');
-  assert.equal(r.captions.length, 1);
-  transcript(reply, 'I used a sandbox and wrote integration tests.');
-  assert.deepEqual(r.captions.map(caption => caption.textContent), [
-    'Walk me through the change. How did you test it? Explain CI (continuous integration).',
-    'What would you do differently?',
-  ]);
+  transcript(capture(40, 100), 'Walk me through the change.');
+  const late = capture(130, 200);
+  transcript(capture(210, 265), 'Explain CI (continuous integration).');
   await r.captions[0].onclick();
+  // Speech committed before the answer still belongs to the answered paragraph.
+  transcript(late, '(upbeat music) How did you test it? [applause]');
+  assert.equal(r.captions.length, 1);
+  transcript(capture(355, 390), 'What would you do differently?');
+  transcript(capture(400, 420), 'And why?');
+  assert.deepEqual(r.captions.map(caption => caption.textContent), [
+    'Walk me through the change. Explain CI (continuous integration). How did you test it?',
+    'What would you do differently? And why?',
+  ]);
   await r.captions[1].onclick();
-  assert.deepEqual(r.answers.map(({ question, command }) => [question, command]), [
-    ['Walk me through the change. How did you test it? Explain CI (continuous integration).', 'short'],
-    ['What would you do differently?', 'short'],
+  assert.deepEqual(r.answers.map(({ question }) => question), [
+    'Walk me through the change. Explain CI (continuous integration).',
+    'What would you do differently? And why?',
   ]);
   await r.elements.stop.onclick();
 });
 
-test('offline transcription joins recruiter sentences through mic noise and starts a new paragraph after a reply', async () => {
+test('offline transcription joins recruiter sentences and starts a new paragraph after an answer', async () => {
   const r = renderer();
-  r.context.micTrack = { stop() {} };
-  vm.runInContext(`navigator.mediaDevices.getUserMedia = async () =>
-    ({ getTracks: () => [micTrack], getAudioTracks: () => [micTrack] });`, r.context);
-  r.elements.microphoneTranscription.checked = true;
   await r.elements.apply.onclick();
   await r.elements.listen.onclick();
   const interviewer = vm.runInContext('recorder', r.context);
-  const mic = vm.runInContext('microphoneRecorder', r.context);
-  const transcribe = async (recorder, queueName, text, start, end) => {
+  const transcribe = async (text, start, end) => {
     r.context.recognized = text;
     vm.runInContext('window.assistant.transcribe = async () => recognized', r.context);
-    recorder.port.onmessage({ data: { type: 'speech', speaking: true } });
-    recorder.port.onmessage({ data: { type: 'speech', speaking: false } });
-    recorder.port.onmessage({ data: { samples: new Float32Array(16000), sampleRate: 16000, final: true, start, end } });
-    await vm.runInContext(queueName, r.context);
+    interviewer.port.onmessage({ data: { type: 'speech', speaking: true } });
+    interviewer.port.onmessage({ data: { type: 'speech', speaking: false } });
+    interviewer.port.onmessage({ data: { samples: new Float32Array(16000), sampleRate: 16000, final: true, start, end } });
+    await vm.runInContext('queue', r.context);
   };
-  await transcribe(interviewer, 'queue', 'Here is the first part.', 10, 50);
-  await transcribe(mic, 'microphoneQueue', '(keyboard typing)', 60, 70);
-  await transcribe(interviewer, 'queue', 'Here is the second part. (upbeat music)', 80, 120);
+  await transcribe('Here is the first part.', 10, 50);
+  await transcribe('Here is the second part. (upbeat music)', 80, 120);
   assert.deepEqual(r.captions.map(caption => caption.textContent), [
     'Here is the first part. Here is the second part.',
   ]);
-  await transcribe(mic, 'microphoneQueue', 'I can give an example.', 140, 160);
-  await transcribe(interviewer, 'queue', 'Could you explain how it worked?', 170, 200);
+  r.elements.question.value = '';
+  await r.elements.answer.onclick();
+  await transcribe('Could you explain how it worked?', 170, 200);
   assert.deepEqual(r.captions.map(caption => caption.textContent), [
     'Here is the first part. Here is the second part.', 'Could you explain how it worked?',
   ]);
@@ -605,22 +599,17 @@ test('auto-answer waits after a pause and answers the whole turn when the interv
   await r.elements.stop.onclick();
 });
 
-test('the microphone stays closed unless mic transcription is turned on', async () => {
+test('listening never opens the microphone', async () => {
   const r = renderer();
   let microphoneRequests = 0;
   r.context.countMicrophone = () => { microphoneRequests++; };
-  vm.runInContext(`navigator.mediaDevices.getUserMedia = async () => { countMicrophone();
-    return { getTracks: () => [], getAudioTracks: () => [] }; };`, r.context);
+  vm.runInContext('navigator.mediaDevices.getUserMedia = async () => { countMicrophone(); };', r.context);
+  assert.equal('microphoneTranscription' in r.elements, false);
   await r.elements.apply.onclick();
-  assert.equal(r.elements.microphoneTranscription.checked, false);
   await r.elements.listen.onclick();
-  assert.equal(r.elements.microphoneTranscription.disabled, true);
+  await new Promise(setImmediate);
   assert.equal(microphoneRequests, 0);
-  assert.equal(vm.runInContext('microphoneRecorder', r.context), undefined);
-  assert.doesNotMatch(r.elements.microphoneState.textContent, /Opening|listening/);
   await r.elements.stop.onclick();
-  assert.equal(r.elements.microphoneState.textContent, 'Mic off');
-  assert.equal(r.elements.microphoneTranscription.disabled, false);
 });
 
 test('auto-answers and edits in the prep pane keep the prep search and editor intact', async () => {
@@ -765,24 +754,24 @@ test('screen captions split interviewer turns around the candidate reply in each
     'Interviewer\nWhat did you build?\nYou\nA billing service.\nInterviewer\nHow big was the team?',
     'You\nA billing service.\nInterviewer\nHow big was the team? And your role?',
     'Interviewer\nHow big was the team? And your role?\nYou\nFive people. I led it.',
-  ]), ['Interviewer What did you build?', 'Interviewer How big was the team? And your role?']);
+  ]), ['What did you build?', 'How big was the team? And your role?']);
   // A question asked again below the candidate reply is new speech.
   assert.deepEqual(await scanCaptionFrames([
     'Interviewer: Can you elaborate?',
     'Interviewer: Can you elaborate?\nYou: Sure, I built the API.',
     'You: Sure, I built the API.',
     'You: Sure, I built the API.\nInterviewer: Can you elaborate?',
-  ]), ['Interviewer: Can you elaborate?', 'Interviewer: Can you elaborate?']);
+  ]), ['Can you elaborate?', 'Can you elaborate?']);
   // Zoom: one speaker at a time.
   assert.deepEqual(await scanCaptionFrames([
     'Interviewer: Can you elaborate?', 'You: Sure, I built the API.', 'Interviewer: Can you elaborate?',
-  ]), ['Interviewer: Can you elaborate?', 'Interviewer: Can you elaborate?']);
+  ]), ['Can you elaborate?', 'Can you elaborate?']);
   // OCR noise in the candidate caption is not a new reply.
   assert.deepEqual(await scanCaptionFrames([
     'Interviewer: How did you scale it?\nYou: We sharded the database',
     'Interviewer: How did you scale it?\nYou: We sharded the databasc',
     'Interviewer: How did you scale it? And why?\nYou: We sharded the database',
-  ]), ['Interviewer: How did you scale it? And why?']);
+  ]), ['How did you scale it? And why?']);
 });
 
 test('screen captions use the candidate display name and start a new caption after the statement', async () => {
@@ -792,22 +781,22 @@ test('screen captions use the candidate display name and start a new caption aft
     'Jane Smith\nTell me about yourself.\nAlex Chen\nI am a backend engineer',
     'Alex Chen\nI am a backend engineer with six years',
     'Alex Chen\nI am a backend engineer with six years\nJane Smith\nWhat stack do you use?',
-  ], 'Alex Chen'), ['Jane Smith Tell me about yourself.', 'Jane Smith What stack do you use?']);
+  ], 'Alex Chen'), ['Tell me about yourself.', 'What stack do you use?']);
   assert.deepEqual(await scanCaptionFrames([
     'Jane Smith (Guest): Why this company?',
     'Jane Smith (Guest): Why this company?\nalex chen: I like the product.',
     'Jane Smith (Guest): Why this company?',
-  ], 'Alex Chen'), ['Jane Smith (Guest): Why this company?', 'Jane Smith (Guest): Why this company?']);
+  ], 'Alex Chen'), ['Why this company?', 'Why this company?']);
   // Interviewer text after the statement is a new caption, even when it continues a sentence.
   assert.deepEqual(await scanCaptionFrames([
     'Interviewer: Tell me about the outage and',
     'Interviewer: Tell me about the outage and\nYou: Sure.',
     'You: Sure.\nInterviewer: what you changed afterwards',
-  ]), ['Interviewer: Tell me about the outage and', 'Interviewer: what you changed afterwards']);
+  ]), ['Tell me about the outage and', 'what you changed afterwards']);
   // Several candidate blocks in view are not new statements on every scan.
   const history = 'Interviewer\nWhat did you build?\nYou\nA billing service.\nInterviewer\nHow big was the team?\nYou\nFive people.';
   assert.deepEqual(await scanCaptionFrames([history, history, history]),
-    ['Interviewer What did you build?', 'Interviewer How big was the team?']);
+    ['What did you build?', 'How big was the team?']);
 });
 
 test('a slow live correction updates the current screen caption', async () => {
@@ -815,4 +804,48 @@ test('a slow live correction updates the current screen caption', async () => {
     'Can you walk me through the deployment pipe',
     ['Can you walk me through the deployment pipeline you built', 6],
   ]), ['Can you walk me through the deployment pipeline you built']);
+});
+
+test('Ask AI and the shortcut answer the newest caption when the box holds an earlier one', async () => {
+  const r = renderer();
+  await r.elements.apply.onclick();
+  vm.runInContext("recordScreenCaption('Tell me about yourself.', 1000)", r.context);
+  await r.captions[0].onclick();
+  assert.equal(r.elements.question.value, 'Tell me about yourself.');
+  vm.runInContext("recordScreenCaption('Why do you want this role?', 30000)", r.context);
+  await r.elements.answer.onclick();
+  assert.equal(r.answers.at(-1).question, 'Why do you want this role?');
+  assert.equal(r.elements.question.value, 'Why do you want this role?');
+  // A question the user edited is answered as written.
+  r.elements.question.value = 'Why do you want this role? Mention the team.';
+  vm.runInContext("recordScreenCaption('What is your notice period?', 60000)", r.context);
+  await r.elements.answer.onclick();
+  assert.equal(r.answers.at(-1).question, 'Why do you want this role? Mention the team.');
+  assert.equal(r.elements.question.value, 'Why do you want this role? Mention the team.');
+});
+
+test('asking without an API key still ends the interviewer turn', async () => {
+  const r = renderer({ configure: async () => ({ localTranscription: true, answersAvailable: false }) });
+  await r.elements.apply.onclick();
+  vm.runInContext("recordScreenCaption('Tell me about your last project', 1000)", r.context);
+  await r.captions[0].onclick();
+  assert.equal(r.answers.length, 0);
+  vm.runInContext("recordScreenCaption('Tell me about your last project and the team', 2000)", r.context);
+  assert.deepEqual(r.captions.map(caption => caption.textContent), ['Tell me about your last project', 'and the team']);
+});
+
+test('a Realtime reconnect drops unfinished text and keeps listening', async () => {
+  const r = renderer({ configure: async () => ({ realtimeTranscription: true, answersAvailable: true }) });
+  await r.elements.apply.onclick();
+  await r.elements.listen.onclick();
+  const [{ id }] = r.realtimeStarts;
+  r.realtimeEvent({ source: 'interviewer', id, type: 'delta', itemId: 'lost', text: 'What is' });
+  assert.equal(r.elements.latestText.textContent, 'What is');
+  r.realtimeEvent({ source: 'interviewer', id, type: 'reconnecting' });
+  assert.equal(r.elements.latestText.textContent, '');
+  assert.equal(r.elements.status.textContent, 'Transcription connection dropped. Reconnecting…');
+  r.realtimeEvent({ source: 'interviewer', id, type: 'reconnected' });
+  assert.equal(r.elements.status.textContent, 'Listening · transcription reconnected.');
+  assert.equal(r.elements.stop.disabled, false);
+  await r.elements.stop.onclick();
 });
